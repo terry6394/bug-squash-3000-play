@@ -1375,8 +1375,32 @@ const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 const clickPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const hitPoint = new THREE.Vector3();
+const boardOccluders = [platform, platformRim, deck, base, ...HOLES.flatMap(h => [h.rim, h.pit])];
+function visibleHitMaterial(hit) {
+  // Three.js raycasting also reports meshes hidden by a parent or material.
+  for (let node = hit.object; node; node = node.parent) {
+    if (!node.visible) return null;
+  }
+  const materials = hit.object.material;
+  const mat = Array.isArray(materials) ? materials[hit.face?.materialIndex] : materials;
+  return mat?.visible && (!mat.transparent || mat.opacity > 0) ? mat : null;
+}
+function bombOcclusionDepth() {
+  const occluders = boardOccluders.slice();
+  // An emerging bomb may still be behind the board or an exit animation.
+  for (const h of HOLES) {
+    if (h.active) continue;
+    if (h.creature.group.visible) occluders.push(h.creature.group);
+    if (h.bomb.group.visible) occluders.push(h.bomb.group);
+  }
+  const front = raycaster.intersectObjects(occluders, true).find(hit => {
+    const mat = visibleHitMaterial(hit);
+    return mat && !mat.transparent && mat.depthWrite;
+  });
+  return front?.distance ?? Infinity;
+}
 ui.canvas.addEventListener('pointerdown', (e) => {
-  if (!running || performance.now() >= endAt) return;
+  if (!e.isPrimary || e.button !== 0 || !running || performance.now() >= endAt) return;
   e.preventDefault();
   const rect = ui.canvas.getBoundingClientRect();
   const px = (e.clientX - rect.left) / rect.width;
@@ -1385,19 +1409,32 @@ ui.canvas.addEventListener('pointerdown', (e) => {
   raycaster.setFromCamera(ndc, camera);
   const active = HOLES.filter(h => h.active);
   const models = active.map(h => h.kind === 'bomb' ? h.bomb.group : h.creature.group);
-  const hit = raycaster.intersectObjects(models, true)[0];
-  if (hit) {
+  let bombDepthLimit, bugAssist;
+  for (const hit of raycaster.intersectObjects(models, true)) {
     let root = hit.object;
     while (root.parent && root.parent !== board) root = root.parent;
     const h = active[models.indexOf(root)];
-    if (h) { whack(h, performance.now()); return; }
+    if (!h) continue;
+    const visibleMat = visibleHitMaterial(hit);
+    if (h.kind === 'bomb') {
+      if (!visibleMat) continue;
+      bombDepthLimit ??= bombOcclusionDepth();
+      if (hit.distance >= bombDepthLimit) continue;
+      whack(h, performance.now());
+      return;
+    }
+    // Pixel-art hitOnly eyes still help bugs, but cannot hide a visible bomb.
+    if (!visibleMat) { bugAssist ??= h; continue; }
+    whack(bugAssist ?? h, performance.now());
+    return;
   }
+  if (bugAssist) { whack(bugAssist, performance.now()); return; }
   clickPlane.constant = -board.position.y;
   if (!raycaster.ray.intersectPlane(clickPlane, hitPoint)) return;
   board.worldToLocal(hitPoint);
   let target = null, bestD = 1e9;
   for (const h of HOLES) {
-    if (!h.active) continue;
+    if (!h.active || h.kind === 'bomb') continue; // Only bugs get plane-based forgiveness.
     const dx = hitPoint.x - h.x, dz = hitPoint.z - h.z;
     const d = dx * dx + dz * dz;
     if (d < 0.9 * 0.9 && d < bestD) { bestD = d; target = h; }
